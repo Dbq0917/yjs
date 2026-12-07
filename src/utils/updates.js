@@ -5,13 +5,15 @@ import * as error from 'lib0/error'
 import * as f from 'lib0/function'
 import * as logging from 'lib0/logging'
 import * as map from 'lib0/map'
+import * as math from 'lib0/math'
 import * as string from 'lib0/string'
 
-import { readIdSet, writeIdSet, createIdSet, intersectSets } from './ids.js'
+import { readIdSet, writeIdSet, createIdSet, intersectSets, diffIdSet, mergeIdSets } from './ids.js'
 
-import { createID } from './ID.js'
+import { createID, ID } from './ID.js'
 import { IdSetEncoderV1, IdSetEncoderV2, UpdateEncoderV1, UpdateEncoderV2 } from './UpdateEncoder.js'
 import { UpdateDecoderV1, UpdateDecoderV2 } from './UpdateDecoder.js'
+import { findIndexSS } from './transaction-helpers.js'
 import { GC } from '../structs/GC.js'
 import {
   Item,
@@ -269,6 +271,414 @@ export const createContentIdsFromUpdateV2 = (update, YDecoder = UpdateDecoderV2)
 export const createContentIdsFromUpdate = update => createContentIdsFromUpdateV2(update, UpdateDecoderV1)
 
 /**
+ * Read all structs of an update, grouped by client, and its delete set.
+ *
+ * @param {Uint8Array} update
+ * @param {typeof UpdateDecoderV2 | typeof UpdateDecoderV1} YDecoder
+ */
+const readUpdateStructs = (update, YDecoder) => {
+  const decoder = new YDecoder(decoding.createDecoder(update))
+  const reader = new LazyStructReader(decoder, false)
+  /**
+   * @type {Map<number,Array<Item|GC|Skip>>}
+   */
+  const structsByClient = new Map()
+  const inserts = createIdSet()
+  for (let curr = reader.curr; curr !== null; curr = reader.next()) {
+    const client = curr.id.client
+    let structs = structsByClient.get(client)
+    if (structs === undefined) {
+      structs = []
+      structsByClient.set(client, structs)
+    }
+    structs.push(curr)
+    if (curr.constructor !== Skip) {
+      inserts.add(client, curr.id.clock, curr.length)
+    }
+  }
+  return {
+    structsByClient,
+    inserts,
+    ds: readIdSet(decoder)
+  }
+}
+
+/**
+ * @param {Map<number,Array<Item|GC|Skip>>} structsByClient
+ * @param {number} client
+ * @param {number} clock
+ * @return {Item|GC|Skip|undefined}
+ */
+const findStruct = (structsByClient, client, clock) => {
+  const structs = structsByClient.get(client)
+  if (structs === undefined || structs.length === 0) return undefined
+  const first = structs[0]
+  const last = structs[structs.length - 1]
+  if (clock < first.id.clock || clock >= last.id.clock + last.length) return undefined
+  return structs[findIndexSS(structs, clock)]
+}
+
+/**
+ * @param {Item|GC|Skip} struct
+ * @return {Array<ID>}
+ */
+const getStructDependencies = struct => {
+  if (struct.constructor !== Item) return []
+  const item = /** @type {Item} */ (struct)
+  /**
+   * @type {Array<ID>}
+   */
+  const dependencies = []
+  if (item.origin !== null) dependencies.push(item.origin)
+  if (item.rightOrigin !== null) dependencies.push(item.rightOrigin)
+  if (item.parent !== null && item.parent.constructor === ID) {
+    dependencies.push(/** @type {ID} */ (item.parent))
+  }
+  return dependencies
+}
+
+/**
+ * Expand a set of selected ids with the structs that the selected items causally depend on.
+ *
+ * A selected slice that starts in the middle of a struct implicitly depends on the id before
+ * it. Dependencies are therefore included as complete structs, which also covers that case.
+ * Ids that are not (or only as a `Skip`) present in `update` are reported as missing.
+ *
+ * @param {Map<number,Array<Item|GC|Skip>>} structsByClient
+ * @param {IdSet} selection
+ * @param {boolean} includeDependencies
+ * @return {{ included: IdSet, missing: IdSet }}
+ */
+const collectStructDependencies = (structsByClient, selection, includeDependencies) => {
+  const included = mergeIdSets([selection])
+  const missing = createIdSet()
+  /**
+   * @type {Set<Item|GC|Skip>}
+   */
+  const inspected = new Set()
+  /**
+   * @type {Array<Item|GC|Skip>}
+   */
+  const stack = []
+  structsByClient.forEach((structs, client) => {
+    for (let i = 0; i < structs.length; i++) {
+      const struct = structs[i]
+      if (struct.constructor !== Skip && selection.intersects(client, struct.id.clock, struct.length)) {
+        stack.push(struct)
+      }
+    }
+  })
+  while (stack.length > 0) {
+    const struct = /** @type {Item|GC|Skip} */ (stack.pop())
+    if (struct.constructor === Skip || inspected.has(struct)) continue
+    inspected.add(struct)
+    included.add(struct.id.client, struct.id.clock, struct.length)
+    const dependencies = getStructDependencies(struct)
+    for (let i = 0; i < dependencies.length; i++) {
+      const dependency = dependencies[i]
+      const dependencyStruct = findStruct(structsByClient, dependency.client, dependency.clock)
+      if (dependencyStruct === undefined || dependencyStruct.constructor === Skip) {
+        if (!included.hasId(dependency)) {
+          missing.add(dependency.client, dependency.clock, 1)
+        }
+      } else if (includeDependencies) {
+        stack.push(dependencyStruct)
+      }
+    }
+  }
+  return { included, missing }
+}
+
+/**
+ * @param {Item|GC|Skip} struct
+ * @return {boolean}
+ */
+const isStructuralContent = struct =>
+  struct.constructor === Item && (
+    /** @type {Item} */ (struct).content.constructor === ContentType ||
+    /** @type {Item} */ (struct).content.constructor === ContentFormat ||
+    /** @type {Item} */ (struct).content.constructor === ContentDoc
+  )
+
+/**
+ * Resolve the parent that an item inherits from the structs its references point to.
+ *
+ * @param {Map<number,Array<Item|GC|Skip>>} structsByClient
+ * @param {Item|GC|Skip} struct
+ * @return {{ parent: any, parentSub: any }}
+ */
+const resolveStructParent = (structsByClient, struct) => {
+  /**
+   * @type {Item|GC|Skip|undefined}
+   */
+  let current = struct
+  const visited = new Set()
+  while (current !== undefined && current.constructor === Item && !visited.has(current)) {
+    visited.add(current)
+    const item = /** @type {Item} */ (current)
+    if (item.parent !== null) {
+      return { parent: item.parent, parentSub: item.parentSub }
+    }
+    if (item.origin !== null) {
+      const dependency = findStruct(structsByClient, item.origin.client, item.origin.clock)
+      if (dependency !== undefined && dependency.constructor !== Skip) {
+        current = dependency
+        continue
+      }
+    }
+    if (item.rightOrigin !== null) {
+      const dependency = findStruct(structsByClient, item.rightOrigin.client, item.rightOrigin.clock)
+      if (dependency !== undefined && dependency.constructor !== Skip) {
+        current = dependency
+        continue
+      }
+    }
+    break
+  }
+  return { parent: null, parentSub: null }
+}
+
+/**
+ * Compute the exact ids to emit for a self-contained selection.
+ *
+ * Selected ids are emitted with their original content. Ids that are only needed to resolve a
+ * causal reference become deleted placeholders, so the extracted update does not leak
+ * neighbouring content. Structural content (nested nodes, formatting markers, subdocs) is kept
+ * as content.
+ *
+ * @param {Map<number,Array<Item|GC|Skip>>} structsByClient
+ * @param {IdSet} selection
+ * @return {{ actual: IdSet, stubs: Map<number,Array<{ clock: number, parent: any, parentSub: any }>>, missing: IdSet }}
+ */
+const collectCompletionIds = (structsByClient, selection) => {
+  const actual = mergeIdSets([selection])
+  /**
+   * @type {Map<number,Map<number,{ clock: number, parent: any, parentSub: any }>>}
+   */
+  const stubsByClient = new Map()
+  const missing = createIdSet()
+  /**
+   * @type {Set<Item|GC>}
+   */
+  const inspected = new Set()
+  /**
+   * @type {Array<Item|GC>}
+   */
+  const stack = []
+  /**
+   * @param {ID} id
+   * @param {any} parent
+   * @param {any} parentSub
+   */
+  const addDependency = (id, parent, parentSub) => {
+    const stubMap = stubsByClient.get(id.client)
+    if (actual.hasId(id) || (stubMap !== undefined && stubMap.has(id.clock))) return
+    const dependency = findStruct(structsByClient, id.client, id.clock)
+    if (dependency === undefined || dependency.constructor === Skip) {
+      missing.add(id.client, id.clock, 1)
+    } else if (isStructuralContent(dependency)) {
+      actual.add(dependency.id.client, dependency.id.clock, dependency.length)
+      stack.push(/** @type {Item|GC} */ (dependency))
+    } else {
+      let stubs = stubsByClient.get(id.client)
+      if (stubs === undefined) {
+        stubs = new Map()
+        stubsByClient.set(id.client, stubs)
+      }
+      stubs.set(id.clock, { clock: id.clock, parent, parentSub })
+      if (parent !== null && parent !== undefined && parent.constructor === ID) {
+        addDependency(/** @type {ID} */ (parent), null, null)
+      }
+    }
+  }
+  /**
+   * @param {Item|GC|Skip} struct
+   * @param {number} start
+   */
+  const inspectSegment = (struct, start) => {
+    if (struct.constructor !== Item) return
+    const item = /** @type {Item} */ (struct)
+    const { parent, parentSub } = resolveStructParent(structsByClient, item)
+    if (start > item.id.clock) {
+      addDependency(createID(item.id.client, start - 1), parent, parentSub)
+    } else if (item.origin !== null) {
+      addDependency(item.origin, parent, parentSub)
+    }
+    if (item.rightOrigin !== null) addDependency(item.rightOrigin, parent, parentSub)
+    if (item.parent !== null && item.parent.constructor === ID) {
+      addDependency(/** @type {ID} */ (item.parent), null, null)
+    }
+  }
+  selection.clients.forEach((ranges, client) => {
+    const structs = structsByClient.get(client)
+    if (structs === undefined) return
+    let structIndex = 0
+    ranges.getIds().forEach(range => {
+      const rangeEnd = range.clock + range.len
+      while (structIndex < structs.length && structs[structIndex].id.clock + structs[structIndex].length <= range.clock) {
+        structIndex++
+      }
+      for (let i = structIndex; i < structs.length && structs[i].id.clock < rangeEnd; i++) {
+        const struct = structs[i]
+        if (struct.constructor === Skip) continue
+        const start = math.max(range.clock, struct.id.clock)
+        const end = math.min(rangeEnd, struct.id.clock + struct.length)
+        if (start < end) inspectSegment(struct, start)
+      }
+    })
+  })
+  while (stack.length > 0) {
+    const struct = /** @type {Item|GC} */ (stack.pop())
+    if (inspected.has(struct)) continue
+    inspected.add(struct)
+    inspectSegment(struct, struct.id.clock)
+  }
+  return {
+    actual,
+    stubs: new Map(Array.from(stubsByClient.entries()).map(([client, stubs]) => [client, Array.from(stubs.values())])),
+    missing
+  }
+}
+
+/**
+ * Return the ids that `update` references without containing them. An update with an empty result
+ * can be applied to an empty document without being suspended as pending structs.
+ *
+ * @param {Uint8Array} update
+ * @param {typeof UpdateDecoderV2 | typeof UpdateDecoderV1} [YDecoder]
+ * @return {IdSet}
+ */
+export const getMissingUpdateDependenciesV2 = (update, YDecoder = UpdateDecoderV2) => {
+  const { structsByClient, inserts } = readUpdateStructs(update, YDecoder)
+  return collectStructDependencies(structsByClient, inserts, false).missing
+}
+
+/**
+ * @param {Uint8Array} update
+ * @return {IdSet}
+ */
+export const getMissingUpdateDependencies = update => getMissingUpdateDependenciesV2(update, UpdateDecoderV1)
+
+/**
+ * @param {Uint8Array} update
+ * @param {typeof UpdateDecoderV2 | typeof UpdateDecoderV1} [YDecoder]
+ * @return {boolean}
+ */
+export const hasMissingUpdateDependenciesV2 = (update, YDecoder = UpdateDecoderV2) => !getMissingUpdateDependenciesV2(update, YDecoder).isEmpty()
+
+/**
+ * @param {Uint8Array} update
+ * @return {boolean}
+ */
+export const hasMissingUpdateDependencies = update => hasMissingUpdateDependenciesV2(update, UpdateDecoderV1)
+
+/**
+ * Whether `update` can be applied to an empty document without leaving any structs pending.
+ *
+ * @param {Uint8Array} update
+ * @param {typeof UpdateDecoderV2 | typeof UpdateDecoderV1} [YDecoder]
+ * @return {boolean}
+ */
+export const isUpdateSelfContainedV2 = (update, YDecoder = UpdateDecoderV2) => !hasMissingUpdateDependenciesV2(update, YDecoder)
+
+/**
+ * @param {Uint8Array} update
+ * @return {boolean}
+ */
+export const isUpdateSelfContained = update => isUpdateSelfContainedV2(update, UpdateDecoderV1)
+
+/**
+ * @param {Uint8Array} update
+ * @param {typeof UpdateDecoderV2 | typeof UpdateDecoderV1} [YDecoder]
+ * @return {boolean}
+ */
+export const isUpdateCompleteV2 = (update, YDecoder = UpdateDecoderV2) => isUpdateSelfContainedV2(update, YDecoder)
+
+/**
+ * @param {Uint8Array} update
+ * @return {boolean}
+ */
+export const isUpdateComplete = update => isUpdateSelfContained(update)
+
+/**
+ * @param {Uint8Array} update
+ * @param {typeof UpdateDecoderV2 | typeof UpdateDecoderV1} [YDecoder]
+ * @return {boolean}
+ */
+export const updateIsCompleteV2 = (update, YDecoder = UpdateDecoderV2) => isUpdateSelfContainedV2(update, YDecoder)
+
+/**
+ * @param {Uint8Array} update
+ * @return {boolean}
+ */
+export const updateIsComplete = update => isUpdateComplete(update)
+
+/**
+ * @param {Uint8Array} update
+ * @param {typeof UpdateDecoderV2 | typeof UpdateDecoderV1} [YDecoder]
+ * @return {boolean}
+ */
+export const updateIsSelfContainedV2 = (update, YDecoder = UpdateDecoderV2) => isUpdateSelfContainedV2(update, YDecoder)
+
+/**
+ * @param {Uint8Array} update
+ * @return {boolean}
+ */
+export const updateIsSelfContained = update => isUpdateSelfContained(update)
+
+/**
+ * @param {Uint8Array} update
+ * @param {typeof UpdateDecoderV2 | typeof UpdateDecoderV1} [YDecoder]
+ * @return {IdSet}
+ */
+export const getMissingDependenciesV2 = (update, YDecoder = UpdateDecoderV2) => getMissingUpdateDependenciesV2(update, YDecoder)
+
+/**
+ * @param {Uint8Array} update
+ * @return {IdSet}
+ */
+export const getMissingDependencies = update => getMissingUpdateDependencies(update)
+
+/**
+ * @param {Uint8Array} update
+ * @param {typeof UpdateDecoderV2 | typeof UpdateDecoderV1} [YDecoder]
+ * @return {boolean}
+ */
+export const hasMissingDependenciesV2 = (update, YDecoder = UpdateDecoderV2) => hasMissingUpdateDependenciesV2(update, YDecoder)
+
+/**
+ * @param {Uint8Array} update
+ * @return {boolean}
+ */
+export const hasMissingDependencies = update => hasMissingUpdateDependencies(update)
+
+/**
+ * @param {Uint8Array} update
+ * @param {typeof UpdateDecoderV2 | typeof UpdateDecoderV1} [YDecoder]
+ * @return {IdSet}
+ */
+export const getMissingStructsV2 = (update, YDecoder = UpdateDecoderV2) => getMissingUpdateDependenciesV2(update, YDecoder)
+
+/**
+ * @param {Uint8Array} update
+ * @return {IdSet}
+ */
+export const getMissingStructs = update => getMissingUpdateDependencies(update)
+
+/**
+ * @param {Uint8Array} update
+ * @param {typeof UpdateDecoderV2 | typeof UpdateDecoderV1} [YDecoder]
+ * @return {boolean}
+ */
+export const hasMissingStructsV2 = (update, YDecoder = UpdateDecoderV2) => hasMissingUpdateDependenciesV2(update, YDecoder)
+
+/**
+ * @param {Uint8Array} update
+ * @return {boolean}
+ */
+export const hasMissingStructs = update => hasMissingUpdateDependencies(update)
+
+/**
  * This method is intended to slice any kind of struct and retrieve the right part.
  * It does not handle side-effects, so it should only be used by the lazy-encoder.
  *
@@ -522,19 +932,21 @@ export const convertUpdateFormatV2ToV1 = update => convertUpdateFormat(update, f
  * Note: If a struct partially overlaps with the contentIds pattern, only the
  * overlapping portion is included in the result.
  *
+ * This is the raw intersection: it does not add causal dependencies. Use
+ * {@link completeUpdateWithContentIdsV2} for an update that can be applied on its own.
+ *
  * @param {Uint8Array} update
  * @param {ContentIds} contentIds - Pattern specifying which content to include
  * @param {typeof UpdateDecoderV1 | typeof UpdateDecoderV2} [YDecoder]
  * @param {typeof UpdateEncoderV1 | typeof UpdateEncoderV2} [YEncoder]
  * @return {Uint8Array<ArrayBuffer>}
  */
-export const intersectUpdateWithContentIdsV2 = (update, contentIds, YDecoder = UpdateDecoderV2, YEncoder = UpdateEncoderV2) => {
+export const intersectUpdateWithContentIdsRawV2 = (update, contentIds, YDecoder = UpdateDecoderV2, YEncoder = UpdateEncoderV2) => {
   const { inserts, deletes } = contentIds
   const encoder = new YEncoder()
   const lazyStructWriter = new LazyStructWriter(encoder)
   const decoder = new YDecoder(decoding.createDecoder(update))
   const reader = new LazyStructReader(decoder, true)
-
   while (reader.curr) {
     const currClientId = reader.curr.id.client
     let nextClock = reader.curr.id.clock
@@ -566,11 +978,244 @@ export const intersectUpdateWithContentIdsV2 = (update, contentIds, YDecoder = U
 }
 
 /**
+ * Add the structs that the selected content causally depends on. The result is a superset of
+ * `intersectUpdateWithContentIds(update, contentIds)` that can be applied to an empty document.
+ *
+ * @param {Uint8Array} update
+ * @param {ContentIds} contentIds
+ * @param {typeof UpdateDecoderV1 | typeof UpdateDecoderV2} [YDecoder]
+ * @param {typeof UpdateEncoderV1 | typeof UpdateEncoderV2} [YEncoder]
+ * @return {Uint8Array<ArrayBuffer>}
+ */
+export const completeUpdateWithContentIdsV2 = (update, contentIds, YDecoder = UpdateDecoderV2, YEncoder = UpdateEncoderV2) => {
+  const source = readUpdateStructs(update, YDecoder)
+  const { actual, stubs } = collectCompletionIds(source.structsByClient, contentIds.inserts)
+  const addedActual = diffIdSet(actual, contentIds.inserts)
+  const encoder = new YEncoder()
+  const lazyStructWriter = new LazyStructWriter(encoder)
+  source.structsByClient.forEach((structs, client) => {
+    /**
+     * @type {Array<{ clock: number, len: number, stub: boolean, parent?: any, parentSub?: any }>}
+     */
+    const segments = []
+    actual.clients.get(client)?.getIds().forEach(range => {
+      segments.push({ clock: range.clock, len: range.len, stub: false })
+    })
+    stubs.get(client)?.forEach(stub => {
+      segments.push({ clock: stub.clock, len: 1, stub: true, parent: stub.parent, parentSub: stub.parentSub })
+    })
+    segments.sort((a, b) => a.clock - b.clock)
+    let nextClock = 0
+    let firstWrite = false
+    let structIndex = 0
+    segments.forEach(segment => {
+      const segmentEnd = segment.clock + segment.len
+      while (structIndex < structs.length && structs[structIndex].id.clock + structs[structIndex].length <= segment.clock) {
+        structIndex++
+      }
+      for (let i = structIndex; i < structs.length && structs[i].id.clock < segmentEnd; i++) {
+        const struct = structs[i]
+        if (struct.constructor === Skip) continue
+        const start = math.max(segment.clock, struct.id.clock)
+        const end = math.min(segmentEnd, struct.id.clock + struct.length)
+        if (start >= end) continue
+        if (firstWrite && nextClock < start) {
+          writeStructToLazyStructWriter(lazyStructWriter, new Skip(createID(client, nextClock), start - nextClock), 0, 0)
+        }
+        if (segment.stub) {
+          writeStructToLazyStructWriter(lazyStructWriter, new Item(
+            createID(client, start),
+            null,
+            null,
+            null,
+            null,
+            segment.parent,
+            segment.parentSub,
+            new ContentDeleted(end - start)
+          ), 0, 0)
+        } else {
+          writeStructToLazyStructWriter(lazyStructWriter, struct, start - struct.id.clock, struct.id.clock + struct.length - end)
+        }
+        nextClock = end
+        firstWrite = true
+      }
+    })
+  })
+  finishLazyStructWriting(lazyStructWriter)
+  const filteredDs = mergeIdSets([
+    intersectSets(source.ds, contentIds.deletes),
+    intersectSets(source.ds, addedActual)
+  ])
+  writeIdSet(encoder, filteredDs)
+  return encoder.toUint8Array()
+}
+
+/**
+ * @param {Uint8Array} update
+ * @param {ContentIds} contentIds
+ * @return {Uint8Array<ArrayBuffer>}
+ */
+export const completeUpdateWithContentIds = (update, contentIds) => completeUpdateWithContentIdsV2(update, contentIds, UpdateDecoderV1, UpdateEncoderV1)
+
+/**
+ * @param {Uint8Array} update
+ * @param {ContentIds} contentIds
+ * @return {Uint8Array<ArrayBuffer>}
+ */
+export const completeUpdate = (update, contentIds) => completeUpdateWithContentIds(update, contentIds)
+
+/**
+ * @param {Uint8Array} update
+ * @param {ContentIds} contentIds
+ * @return {Uint8Array<ArrayBuffer>}
+ */
+export const completeUpdateV2 = (update, contentIds) => completeUpdateWithContentIdsV2(update, contentIds, UpdateDecoderV2, UpdateEncoderV2)
+
+/**
+ * @param {Uint8Array} update
+ * @param {ContentIds} contentIds
+ * @return {Uint8Array<ArrayBuffer>}
+ */
+export const intersectUpdateWithContentIdsAndDependencies = (update, contentIds) => completeUpdateWithContentIds(update, contentIds)
+
+/**
+ * @param {Uint8Array} update
+ * @param {ContentIds} contentIds
+ * @return {Uint8Array<ArrayBuffer>}
+ */
+export const intersectUpdateWithContentIdsAndDependenciesV2 = (update, contentIds) => completeUpdateWithContentIdsV2(update, contentIds, UpdateDecoderV2, UpdateEncoderV2)
+
+/**
+ * @param {Uint8Array} update
+ * @param {ContentIds} contentIds
+ * @return {Uint8Array<ArrayBuffer>}
+ */
+export const intersectUpdateWithContentIdsWithDependencies = (update, contentIds) => completeUpdateWithContentIds(update, contentIds)
+
+/**
+ * @param {Uint8Array} update
+ * @param {ContentIds} contentIds
+ * @return {Uint8Array<ArrayBuffer>}
+ */
+export const intersectUpdateWithContentIdsWithDependenciesV2 = (update, contentIds) => completeUpdateWithContentIdsV2(update, contentIds, UpdateDecoderV2, UpdateEncoderV2)
+
+/**
+ * @param {Uint8Array} update
+ * @param {ContentIds} contentIds
+ * @return {Uint8Array<ArrayBuffer>}
+ */
+export const completeIntersectUpdateWithContentIds = (update, contentIds) => completeUpdateWithContentIds(update, contentIds)
+
+/**
+ * @param {Uint8Array} update
+ * @param {ContentIds} contentIds
+ * @return {Uint8Array<ArrayBuffer>}
+ */
+export const completeIntersectUpdateWithContentIdsV2 = (update, contentIds) => completeUpdateWithContentIdsV2(update, contentIds, UpdateDecoderV2, UpdateEncoderV2)
+
+/**
+ * @param {Uint8Array} update
+ * @param {ContentIds} contentIds
+ * @return {Uint8Array<ArrayBuffer>}
+ */
+export const makeUpdateSelfContained = (update, contentIds) => completeUpdateWithContentIds(update, contentIds)
+
+/**
+ * @param {Uint8Array} update
+ * @param {ContentIds} contentIds
+ * @return {Uint8Array<ArrayBuffer>}
+ */
+export const makeUpdateSelfContainedV2 = (update, contentIds) => completeUpdateWithContentIdsV2(update, contentIds, UpdateDecoderV2, UpdateEncoderV2)
+
+/**
+ * @param {Uint8Array} update
+ * @param {ContentIds} contentIds
+ * @return {Uint8Array<ArrayBuffer>}
+ */
+export const fillUpdateDependencies = (update, contentIds) => completeUpdateWithContentIds(update, contentIds)
+
+/**
+ * @param {Uint8Array} update
+ * @param {ContentIds} contentIds
+ * @return {Uint8Array<ArrayBuffer>}
+ */
+export const fillUpdateDependenciesV2 = (update, contentIds) => completeUpdateWithContentIdsV2(update, contentIds, UpdateDecoderV2, UpdateEncoderV2)
+
+/**
+ * @typedef {Object} IntersectUpdateOptions
+ * @property {boolean} [includeDependencies]
+ * @property {boolean} [includeMissingDependencies]
+ * @property {boolean} [includeMissing]
+ * @property {boolean} [withDependencies]
+ * @property {boolean} [withCausalDependencies]
+ * @property {boolean} [addDependencies]
+ * @property {boolean} [fillMissingDependencies]
+ * @property {boolean} [complete]
+ */
+
+/**
  * Filter an update (V1 format) to only include content specified by a ContentIds pattern.
+ * This raw variant does not add causal dependencies.
  *
  * @param {Uint8Array} update
  * @param {ContentIds} contentIds - Pattern specifying which content to include
  * @return {Uint8Array<ArrayBuffer>}
  */
-export const intersectUpdateWithContentIds = (update, contentIds) =>
-  intersectUpdateWithContentIdsV2(update, contentIds, UpdateDecoderV1, UpdateEncoderV1)
+export const intersectUpdateWithContentIdsRaw = (update, contentIds) =>
+  intersectUpdateWithContentIdsRawV2(update, contentIds, UpdateDecoderV1, UpdateEncoderV1)
+
+/**
+ * Filter an update to only include content specified by a ContentIds pattern and add the
+ * structs that the selected content causally depends on.
+ *
+ * @param {Uint8Array} update
+ * @param {ContentIds} contentIds
+ * @param {typeof UpdateDecoderV1 | typeof UpdateDecoderV2 | IntersectUpdateOptions | boolean} [YDecoder]
+ * @param {typeof UpdateEncoderV1 | typeof UpdateEncoderV2} [YEncoder]
+ * @param {IntersectUpdateOptions} [opts]
+ * @return {Uint8Array<ArrayBuffer>}
+ */
+export const intersectUpdateWithContentIdsV2 = (update, contentIds, YDecoder = UpdateDecoderV2, YEncoder = UpdateEncoderV2, opts) => {
+  if (YDecoder !== undefined && typeof YDecoder !== 'function') {
+    opts = /** @type {IntersectUpdateOptions|boolean|undefined} */ (YDecoder) === true
+      ? { includeDependencies: true }
+      : /** @type {IntersectUpdateOptions} */ (YDecoder)
+    YDecoder = UpdateDecoderV2
+    YEncoder = UpdateEncoderV2
+  }
+  if (opts !== undefined && (
+    opts.includeDependencies === true ||
+    opts.includeMissingDependencies === true ||
+    opts.includeMissing === true ||
+    opts.withDependencies === true ||
+    opts.withCausalDependencies === true ||
+    opts.addDependencies === true ||
+    opts.fillMissingDependencies === true ||
+    opts.complete === true
+  )) {
+    return completeUpdateWithContentIdsV2(update, contentIds, YDecoder, YEncoder)
+  }
+  return intersectUpdateWithContentIdsRawV2(update, contentIds, YDecoder, YEncoder)
+}
+
+/**
+ * @param {Uint8Array} update
+ * @param {ContentIds} contentIds
+ * @param {IntersectUpdateOptions|boolean} [opts]
+ * @return {Uint8Array<ArrayBuffer>}
+ */
+export const intersectUpdateWithContentIds = (update, contentIds, opts) => {
+  if (opts === true || (opts !== undefined && typeof opts === 'object' && (
+    opts.includeDependencies === true ||
+    opts.includeMissingDependencies === true ||
+    opts.includeMissing === true ||
+    opts.withDependencies === true ||
+    opts.withCausalDependencies === true ||
+    opts.addDependencies === true ||
+    opts.fillMissingDependencies === true ||
+    opts.complete === true
+  ))) {
+    return completeUpdateWithContentIds(update, contentIds)
+  }
+  return intersectUpdateWithContentIdsRaw(update, contentIds)
+}

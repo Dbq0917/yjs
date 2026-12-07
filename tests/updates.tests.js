@@ -497,8 +497,8 @@ const insertIds = (client, clock, len) => {
 }
 
 const mergeFunctions = [
-  { merge: Y.mergeUpdates, encode: Y.encodeStateAsUpdate, apply: Y.applyUpdate, decode: Y.decodeUpdate, intersect: Y.intersectUpdateWithContentIds, contentIds: Y.createContentIdsFromUpdate, v2: false },
-  { merge: Y.mergeUpdatesV2, encode: Y.encodeStateAsUpdateV2, apply: Y.applyUpdateV2, decode: Y.decodeUpdateV2, intersect: Y.intersectUpdateWithContentIdsV2, contentIds: Y.createContentIdsFromUpdateV2, v2: true }
+  { merge: Y.mergeUpdates, encode: Y.encodeStateAsUpdate, apply: Y.applyUpdate, decode: Y.decodeUpdate, intersect: Y.intersectUpdateWithContentIdsRaw, contentIds: Y.createContentIdsFromUpdate, v2: false },
+  { merge: Y.mergeUpdatesV2, encode: Y.encodeStateAsUpdateV2, apply: Y.applyUpdateV2, decode: Y.decodeUpdateV2, intersect: Y.intersectUpdateWithContentIdsRawV2, contentIds: Y.createContentIdsFromUpdateV2, v2: true }
 ]
 
 /**
@@ -670,4 +670,86 @@ export const testRepeatMergeUpdatesWithGcdEncodings = tc => {
     // the full history is retained if it comes first
     t.compare(describeUpdate(enc.merge(fullHistory.concat(encodings))), expected)
   }
+}
+
+/**
+ * Selecting content that causally depends on earlier structs must bring those structs along.
+ * The completed update may be applied to an empty document and to a document that already has
+ * the full history; the result must be the same, and unrelated content must not be included.
+ *
+ * @param {t.TestCase} _tc
+ */
+export const testIntersectUpdateAddsCausalDependencies = _tc => {
+  mergeFunctions.forEach(enc => {
+    const source = new Y.Doc({ gc: false })
+    const text = source.get('text')
+    text.insert(0, 'a') // clock 0
+    text.insert(1, 'b') // clock 1, depends on clock 0
+    text.insert(2, 'c') // clock 2, depends on clock 1
+    const other = source.get('other')
+    other.insert(0, 'x') // unrelated content
+    other.insert(1, 'y')
+    const client = source.clientID
+    const sourceUpdate = enc.encode(source)
+    const selection = insertIds(client, 2, 1)
+    const chunk = enc.v2
+      ? Y.completeUpdateV2(sourceUpdate, selection)
+      : Y.completeUpdate(sourceUpdate, selection)
+
+    const getMissing = enc.v2 ? Y.getMissingUpdateDependenciesV2 : Y.getMissingUpdateDependencies
+    const isSelfContained = enc.v2 ? Y.isUpdateSelfContainedV2 : Y.isUpdateSelfContained
+    const rawChunk = enc.intersect(sourceUpdate, selection)
+    t.assert(!isSelfContained(rawChunk))
+    t.assert(!getMissing(rawChunk).isEmpty())
+    t.compare(
+      enc.v2 ? Y.intersectUpdateWithContentIdsV2(sourceUpdate, selection) : Y.intersectUpdateWithContentIds(sourceUpdate, selection),
+      rawChunk
+    )
+    t.compare(
+      enc.v2
+        ? Y.intersectUpdateWithContentIdsV2(sourceUpdate, selection, { includeDependencies: true })
+        : Y.intersectUpdateWithContentIds(sourceUpdate, selection, { includeDependencies: true }),
+      chunk
+    )
+    t.assert(enc.contentIds(chunk).inserts.hasId(new Y.ID(client, 2)))
+    t.assert(!enc.contentIds(rawChunk).inserts.hasId(new Y.ID(client, 0)))
+    t.assert(isSelfContained(chunk))
+    t.assert(getMissing(chunk).isEmpty())
+    const structs = enc.decode(chunk).structs.filter(s => !(s instanceof Y.Skip))
+    t.compare(structs.map(s => [s.id.clock, s.length]), [[1, 1], [2, 1]])
+    t.assert(!structs.some(s => s.id.client === client && s.id.clock >= 3))
+
+    // The same bytes must not depend on the target already knowing the causal history.
+    const empty = new Y.Doc()
+    enc.apply(empty, chunk)
+    t.assert(empty.store.pendingStructs === null)
+    t.compareStrings(empty.get('text').toString(), 'c')
+    t.compareStrings(empty.get('other').toString(), '')
+    enc.apply(empty, chunk)
+    t.compareStrings(empty.get('text').toString(), 'c')
+
+    // On a target with the full history the update must not change anything.
+    const full = new Y.Doc()
+    enc.apply(full, sourceUpdate)
+    const before = enc.encode(full)
+    enc.apply(full, chunk)
+    t.assert(full.store.pendingStructs === null)
+    t.compare(enc.encode(full), before)
+    t.assert(isSelfContained(chunk))
+
+    // Completing an already completed selection and applying it again are both idempotent.
+    const completeAgain = enc.v2
+      ? Y.completeUpdateV2(chunk, selection)
+      : Y.completeUpdate(chunk, selection)
+    t.compare(completeAgain, chunk)
+    t.compare(chunk, enc.v2 ? Y.completeUpdateV2(sourceUpdate, selection) : Y.completeUpdate(sourceUpdate, selection))
+
+    // An update that really lacks a dependency is reported instead of silently looking complete.
+    const stateVector = Y.encodeStateVector(new Map([[client, 2]]))
+    const partial = enc.v2
+      ? Y.diffUpdateV2(sourceUpdate, stateVector)
+      : Y.diffUpdate(sourceUpdate, stateVector)
+    t.assert(!isSelfContained(partial))
+    t.assert(!getMissing(partial).isEmpty())
+  })
 }
