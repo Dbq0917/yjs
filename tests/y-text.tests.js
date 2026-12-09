@@ -1771,6 +1771,148 @@ export const testIncrementalUpdatesPerformanceOnLargeFragmentedDocument = _tc =>
 }
 
 /**
+ * Every read path (`get`, `slice`, `toString`, export) must address the same
+ * UTF-16 code-unit index space as native JavaScript strings — including
+ * surrogate pairs (emoji / ZWJ sequences), after deletions and fragmentation,
+ * and out of bounds. The hot read path must index the backing `ContentString.str`
+ * directly instead of rebuilding `str.split('')` on every lookup.
+ *
+ * @param {t.TestCase} _tc
+ */
+export const testTextCharacterIndexing = _tc => {
+  const doc = new Y.Doc({ gc: false })
+  const ytext = doc.get('article')
+  const source = 'ab😀cd👩‍💻ef'
+  ytext.insert(0, source)
+
+  for (let index = 0; index < source.length; index++) {
+    t.assert(ytext.get(index) === source[index])
+  }
+  t.assert(ytext.get(source.length) === undefined)
+  t.assert(ytext.get(-1) === undefined)
+  t.compareArrays(ytext.slice(0, source.length), source.split(''))
+  t.compareStrings(ytext.slice(2, 6).join(''), source.slice(2, 6))
+  t.compareArrays(ytext.slice(-4, -1), source.slice(-4, -1).split(''))
+
+  /**
+   * @param {import('../src/ynode.js').YNode<any>} textType
+   */
+  const assertReadsMatchString = textType => {
+    const visible = textType.toString()
+    for (let index = 0; index <= visible.length + 1; index++) {
+      t.assert(textType.get(index) === visible[index])
+    }
+    for (let start = 0; start <= visible.length; start++) {
+      for (let end = start; end <= visible.length; end++) {
+        t.compareStrings(textType.slice(start, end).join(''), visible.slice(start, end))
+      }
+    }
+  }
+
+  ytext.delete(4, 1)
+  t.compareStrings(ytext.toString(), source.slice(0, 4) + source.slice(5))
+  assertReadsMatchString(ytext)
+
+  ytext.delete(0, 2)
+  t.compareStrings(ytext.toString(), source.slice(2, 4) + source.slice(5))
+  assertReadsMatchString(ytext)
+
+  const fragmented = new Y.Doc({ gc: false })
+  const fragmentedText = fragmented.get('fragmented')
+  fragmentedText.insert(0, 'hello')
+  fragmentedText.insert(5, '😀')
+  fragmentedText.insert(7, 'world')
+  const fragmentedSource = 'hello😀world'
+  t.compareStrings(fragmentedText.toString(), fragmentedSource)
+  for (let index = 0; index < fragmentedSource.length; index++) {
+    t.assert(fragmentedText.get(index) === fragmentedSource[index])
+  }
+  t.compareArrays(fragmentedText.slice(3, 10), fragmentedSource.slice(3, 10).split(''))
+  fragmentedText.delete(5, 2)
+  t.compareStrings(fragmentedText.toString(), 'helloworld')
+  assertReadsMatchString(fragmentedText)
+}
+
+/**
+ * Slice bounds follow native `String#slice` clamping for every out-of-range
+ * / negative combination, and randomized boundary-safe edits keep `get`,
+ * `slice` and `toString` aligned with the native string index space.
+ *
+ * @param {t.TestCase} _tc
+ */
+export const testTextCharacterIndexBoundsAndRandomEdits = _tc => {
+  const source = 'a😀b中👩‍💻c🎉'
+  const doc = new Y.Doc({ gc: false })
+  const ytext = doc.get('article')
+  ytext.insert(0, source)
+
+  // Exhaustive bound matrix: every raw start/end around the edges, including
+  // over-negative and over-positive values, must clamp like String#slice.
+  for (let start = -source.length - 6; start <= source.length + 6; start++) {
+    for (let end = -source.length - 6; end <= source.length + 6; end++) {
+      const expected = source.slice(start, end)
+      const actual = ytext.slice(start, end)
+      t.compareStrings(actual.join(''), expected)
+      t.compareArrays(actual, expected.split(''))
+    }
+  }
+
+  /**
+   * Offsets that are code-point boundaries (never inside a surrogate pair).
+   * @param {string} text
+   * @return {Array<number>}
+   */
+  const codePointBoundaries = text => {
+    const boundaries = [0]
+    for (let i = 1; i < text.length; i++) {
+      const code = text.charCodeAt(i)
+      if (!(code >= 0xDC00 && code <= 0xDFFF)) boundaries.push(i)
+    }
+    boundaries.push(text.length)
+    return boundaries
+  }
+
+  const alphabet = ['x', '中', '😀', '👩‍💻', '🎉', 'q']
+  let nativeText = source
+  let seed = 0x1234_5678
+  const random = () => {
+    seed = (Math.imul(seed, 1_664_525) + 1_013_904_223) >>> 0
+    return seed / 4_294_967_296
+  }
+
+  for (let step = 0; step < 160; step++) {
+    const boundaries = codePointBoundaries(nativeText)
+    const boundaryCount = boundaries.length - 1
+    if (random() < 0.45 && boundaryCount > 1) {
+      const b0 = boundaries[Math.floor(random() * boundaryCount)]
+      const b1 = boundaries[Math.floor(random() * boundaryCount) + 1]
+      const start = Math.min(b0, b1)
+      const end = Math.max(b0, b1)
+      ytext.delete(start, end - start)
+      nativeText = nativeText.slice(0, start) + nativeText.slice(end)
+    } else {
+      const at = boundaries[Math.floor(random() * boundaries.length)]
+      const insert = alphabet[Math.floor(random() * alphabet.length)]
+      ytext.insert(at, insert)
+      nativeText = nativeText.slice(0, at) + insert + nativeText.slice(at)
+    }
+
+    t.assert(ytext.length === nativeText.length)
+    t.compareStrings(ytext.toString(), nativeText)
+    for (let index = 0; index < nativeText.length; index++) {
+      t.assert(ytext.get(index) === nativeText[index])
+    }
+    if (step % 10 === 0) {
+      for (let k = 0; k < 24; k++) {
+        const start = Math.floor(random() * (nativeText.length + 1))
+        const end = Math.floor(random() * (nativeText.length + 1))
+        t.compareStrings(ytext.slice(start, end).join(''), nativeText.slice(start, end))
+      }
+    }
+  }
+}
+
+/**
  * Splitting surrogates can lead to invalid encoded documents.
  *
  * https://github.com/yjs/yjs/issues/248

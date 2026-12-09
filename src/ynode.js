@@ -35,6 +35,7 @@ import { getItemCleanStart, cleanupFormattingGap } from './utils/transaction-hel
 import { transact } from './utils/Transaction.js'
 import { YEvent } from './utils/YEvent.js'
 import { $doc } from './utils/schemas.js'
+import { contentCodeUnitAt, contentIndexable, normalizeSliceBound } from './utils/text-index.js'
 
 /**
  * @typedef {Object<string,any>|Array<any>|number|null|string|Uint8Array|BigInt|YNode<any>} YValue
@@ -2257,25 +2258,30 @@ export const equalFormats = (a, b) => a === b || (typeof a === 'object' && typeo
  */
 export const typeListSlice = (type, start, end) => {
   type.doc ?? warnPrematureAccess()
-  if (start < 0) {
-    start = type._length + start
+  // One index space for every text read: UTF-16 code units (see utils/text-index).
+  // Normalize/clamp bounds like native slice so out-of-range and negative
+  // arguments resolve to the same range as `String#slice`.
+  const length = type._length
+  start = normalizeSliceBound(length, start)
+  end = normalizeSliceBound(length, end)
+  if (start >= end) {
+    return []
   }
-  if (end < 0) {
-    end = type._length + end
-  }
-  let len = end - start
+  let remaining = end - start
   const cs = []
   let n = type._start
-  while (n !== null && len > 0) {
+  while (n !== null && remaining > 0) {
     if (n.countable && !n.deleted) {
-      const c = n.content.getContent()
-      if (c.length <= start) {
-        start -= c.length
+      const characters = contentIndexable(n.content)
+      const itemLength = characters.length
+      if (itemLength <= start) {
+        start -= itemLength
       } else {
-        for (let i = start; i < c.length && len > 0; i++) {
-          cs.push(c[i])
-          len--
+        const take = Math.min(itemLength - start, remaining)
+        for (let i = 0; i < take; i++) {
+          cs.push(characters[start + i])
         }
+        remaining -= take
         start = 0
       }
     }
@@ -2305,7 +2311,10 @@ export const typeListGet = (type, index) => {
   for (; n !== null; n = n.right) {
     if (!n.deleted && n.countable) {
       if (index < n.length) {
-        return n.content.getContent()[index]
+        // Direct backing-string indexing for ContentString: identical to
+        // `getContent()[index]` (= `str.split('')[index]`) without rebuilding
+        // the whole character array on every lookup.
+        return contentCodeUnitAt(n.content, index)
       }
       index -= n.length
     }
